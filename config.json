@@ -1,0 +1,9 @@
+{
+  "IMMICH_URL": "http://localhost:2283",
+  "API_KEY": "apikey",
+  "IMPORT_DIR": "C:\\immitch-app\\import",
+  "DRY_RUN": false,
+  "MAX_PREVIEW_SIZE": 1920,
+  "PREVIEW_QUALITY": 75,
+  "WATERMARK_TEXT": "PO MIĘDZY KŻ"
+}
