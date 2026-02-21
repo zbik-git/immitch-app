@@ -5,6 +5,9 @@ import requests
 from datetime import datetime, timezone
 from PIL import Image, ImageDraw, ImageFont
 import io
+import threading
+import time
+import math
 
 # ===================== KONFIGURACJA =====================
 CONFIG_FILE = "config.json"
@@ -22,8 +25,10 @@ API_KEY = config.get("API_KEY", "")
 IMPORT_DIR = config.get("IMPORT_DIR", "./import")
 DRY_RUN = config.get("DRY_RUN", True)
 MAX_PREVIEW_SIZE = config.get("MAX_PREVIEW_SIZE", 1920)
-PREVIEW_QUALITY = config.get("PREVIEW_QUALITY", 75)
+PREVIEW_QUALITY = config.get("PREVIEW_QUALITY", 72)
 WATERMARK_TEXT = config.get("WATERMARK_TEXT", "PO MIĘDZY KŻ")
+PORTRAIT_SIZE  = (1080, 1620)   # 2:3
+LANDSCAPE_SIZE = (1620, 1080)   # 3:2
 
 HEADERS = {"x-api-key": API_KEY}
 # ======================================================
@@ -49,7 +54,7 @@ def print_summary():
     log(f"✅ Zdjęcia dodane z watermarkiem: {SUMMARY['added_watermark']}")
     log(f"📤 Zdjęcia dodane bez watermarka: {SUMMARY['added_no_watermark']}")
     log(f"🗑 Zdjęcia usunięte z Immich: {SUMMARY['removed']}")
-# =========================================================
+# ======================================================
 
 # ===================== IMMICH API ======================
 def get_albums():
@@ -123,53 +128,122 @@ def remove_asset(asset_id):
     r.raise_for_status()
 # ======================================================
 
-# ===================== WATERMARK =======================
-def apply_watermark_to_bytes(src, album_name, max_size=MAX_PREVIEW_SIZE, quality=PREVIEW_QUALITY):
-    img = Image.open(src).convert("RGBA")
+# ===================== WATERMARK ======================
+# ======================================================
+MODES = {
+    "light": {
+        "line_spacing": 85,
+        "line_width": 2,
+        "line_alpha": 28,
+        "text_alpha": 105,
+        "density": 420,   # im mniejsze, tym więcej linii
+    },
+    "medium": {
+        "line_spacing": 65,
+        "line_width": 1,
+        "line_alpha": 28,
+        "text_alpha": 135,
+        "density": 320,
+    },
+    "hardcore": {
+        "line_spacing": 50,
+        "line_width": 1,
+        "line_alpha": 40,
+        "text_alpha": 190,
+        "density": 250,
+    },
+}
+
+def apply_dense_watermark_to_bytes(
+    src,
+    album_name,
+    quality=PREVIEW_QUALITY,
+    mode="light"
+):
+    img = Image.open(src)
+    exif_data = img.info.get("exif")
+    img = img.convert("RGBA")
+
+    # ================= ORIENTACJA + ROZMIAR =================
     w, h = img.size
-    scale = min(max_size / w, max_size / h, 1)
-    if scale < 1:
-        img = img.resize((int(w*scale), int(h*scale)), Image.LANCZOS)
+    if h >= w:
+        img = img.resize(PORTRAIT_SIZE, Image.LANCZOS)
+    else:
+        img = img.resize(LANDSCAPE_SIZE, Image.LANCZOS)
+
+    w, h = img.size
+    cfg = MODES.get(mode, MODES["medium"])
 
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Krzyż z linii
-    line_spacing = 60
-    line_width = 2
-    line_color = (255, 255, 255, 65)
-    for x in range(-h, w + h, line_spacing):
-        draw.line((x, 0, x + h, h), fill=line_color, width=line_width)
-    for x in range(-h, w + h, line_spacing):
-        draw.line((x, h, x + h, 0), fill=line_color, width=line_width)
+    # ================= SIATKA LINIOWA (↘ + ↙) =================
+    line_color = (255, 255, 255, cfg["line_alpha"])
+    spacing = cfg["line_spacing"]
 
-    text_to_draw = f"{album_name} – {WATERMARK_TEXT}"
-    text_spacing = 400
-    text_color = (255, 255, 255, 200)
-    shadow_color = (0,0,0,150)
+    for x in range(-h, w + h, spacing):
+        draw.line((x, 0, x + h, h), fill=line_color, width=cfg["line_width"])
+        draw.line((x, h, x + h, 0), fill=line_color, width=cfg["line_width"])
 
+    # ================= TEKST =================
+    filename = os.path.basename(src)
+    text = f"{filename} – {WATERMARK_TEXT}"
+
+    font_size = max(11, min(w, h) // 22)
     try:
-        font = ImageFont.truetype("arial.ttf", 30)
+        font = ImageFont.truetype("arial.ttf", font_size)
     except IOError:
         font = ImageFont.load_default()
 
-    text_layer = Image.new("RGBA", img.size, (0,0,0,0))
-    text_draw = ImageDraw.Draw(text_layer)
-    for y in range(-text_spacing, h + text_spacing, text_spacing):
-        for x in range(-text_spacing, w + text_spacing, text_spacing):
-            text_draw.text((x+2,y+2), text_to_draw, fill=shadow_color, font=font)
-            text_draw.text((x,y), text_to_draw, fill=text_color, font=font)
+    text_color = (255, 255, 255, cfg["text_alpha"])
+    shadow_color = (0, 0, 0, int(cfg["text_alpha"] * 0.6))
 
-    text_layer = text_layer.rotate(30, expand=False)
+    text_layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    text_draw = ImageDraw.Draw(text_layer)
+
+    # ================= ILOŚĆ LINII ZALEŻNA OD ROZDZIELCZOŚCI =================
+    diag = math.hypot(w, h)
+    lines = max(3, int(diag / cfg["density"]))
+
+    step_y = h / (lines + 1)
+
+    for i in range(1, lines + 1):
+        y = int(i * step_y)
+        offset_x = (i % 2) * (w // 8)
+
+        for x in range(-w, w * 2, w // 2):
+            text_draw.text(
+                (x + offset_x + 1, y + 1),
+                text,
+                fill=shadow_color,
+                font=font
+            )
+            text_draw.text(
+                (x + offset_x, y),
+                text,
+                fill=text_color,
+                font=font
+            )
+
+    # ================= STAŁY KIERUNEK ↙ =================
+    text_layer = text_layer.rotate(
+        -45,
+        center=(w // 2, h // 2),
+        expand=False
+    )
+
     overlay = Image.alpha_composite(overlay, text_layer)
     result = Image.alpha_composite(img, overlay)
 
+    # ================= ZAPIS =================
     output = io.BytesIO()
-    result.convert("RGB").save(output, format="JPEG", quality=quality)
+    if exif_data:
+        result.convert("RGB").save(output, "JPEG", quality=quality, exif=exif_data)
+    else:
+        result.convert("RGB").save(output, "JPEG", quality=quality)
+
     output.seek(0)
     return output
-# ======================================================
-
 # ===================== HELPER ==========================
 def remove_watermark_in_place(path, quality=95, max_size=None):
     img = Image.open(path).convert("RGB")
@@ -179,15 +253,89 @@ def remove_watermark_in_place(path, quality=95, max_size=None):
         if scale < 1:
             img = img.resize((int(w*scale), int(h*scale)), Image.LANCZOS)
     img.save(path, quality=quality)
+
+def is_valid_image_file(filename, folder_name=None):
+    if filename.startswith(".") and not filename.startswith("._"):
+        if folder_name:
+            log(f"⏭ Pomijam ukryty plik: {filename} w {folder_name}")
+        return False
+    if filename.startswith("._"):
+        if folder_name:
+            log(f"🗑 Usuwam plik AppleDouble: {filename} w {folder_name}")
+        return False
+    return filename.lower().endswith((".jpg", ".jpeg", ".png"))
+
+def cleanup_mac_files(folder_path):
+    removed = []
+    for f in os.listdir(folder_path):
+        if f.startswith("._"):
+            try:
+                os.remove(os.path.join(folder_path, f))
+                removed.append(f)
+            except Exception as e:
+                log(f"❌ Nie udało się usunąć {f}: {e}")
+    if removed:
+        log(f"🗑 Usunięto pliki AppleDouble z {folder_path}: {', '.join(removed)}")
 # ======================================================
 
-# ===================== LOGIKA ==========================
+# ===================== USUWANIE BRAKUJĄCYCH ZDJĘĆ ======================
+def remove_deleted_assets_from_album(album_id, folder_path):
+    if DRY_RUN:
+        log(f"💡 DRY RUN: sprawdzanie brakujących zdjęć w {folder_path}")
+        return
+
+    assets = get_album_assets(album_id)
+    local_files = set(f for f in os.listdir(folder_path) if is_valid_image_file(f))
+    removed_files = []
+
+    for asset in assets:
+        filename = asset.get("originalFileName")
+        asset_id = asset.get("id")
+        if filename and filename not in local_files:
+            remove_asset(asset_id)
+            removed_files.append(filename)
+            SUMMARY['removed'] += 1
+
+    if removed_files:
+        log(f"🗑 Usunięto {len(removed_files)} brakujących zdjęć z albumu '{os.path.basename(folder_path)}':")
+        for f in removed_files:
+            log(f"   - {f}")
+# ======================================================
+
+# ===================== IMPORT CONTROL ==================
+IMPORT_PAUSE = False
+IMPORT_STOP = False
+CONTROL_ACTIVE = False
+
+def import_control_thread():
+    global IMPORT_PAUSE, IMPORT_STOP, CONTROL_ACTIVE
+    while CONTROL_ACTIVE:
+        cmd = input("\nSterowanie importem: 1=wstrzymaj, 2=wznów, 3=przerwij: ").strip()
+        if cmd == "1":
+            IMPORT_PAUSE = True
+            print("⏸ Import wstrzymany")
+        elif cmd == "2":
+            IMPORT_PAUSE = False
+            print("▶ Import wznowiony")
+        elif cmd == "3":
+            IMPORT_STOP = True
+            print("⏹ Import przerwany")
+            CONTROL_ACTIVE = False
+            break
+        else:
+            print("❌ Niepoprawna komenda")
+# ======================================================
+
+# ===================== LOGIKA IMPORTU ==================
 def import_photos():
+    global IMPORT_PAUSE, IMPORT_STOP, CONTROL_ACTIVE
     albums = get_albums()
     for folder in os.listdir(IMPORT_DIR):
         folder_path = os.path.join(IMPORT_DIR, folder)
         if not os.path.isdir(folder_path):
             continue
+
+        cleanup_mac_files(folder_path)
 
         album_id = None
         if not DRY_RUN:
@@ -208,117 +356,101 @@ def import_photos():
                     existing_assets[a["originalFileName"]] = True
             remove_deleted_assets_from_album(album_id, folder_path)
 
+        valid_files = [f for f in sorted(os.listdir(folder_path)) if is_valid_image_file(f, folder_name=folder)]
+        total_files = len(valid_files)
         asset_ids_to_add = []
-        for file in sorted(os.listdir(folder_path)):
-            if not file.lower().endswith((".jpg", ".jpeg", ".png")):
-                continue
+
+        CONTROL_ACTIVE = True
+        threading.Thread(target=import_control_thread, daemon=True).start()
+        print("Sterowanie importem: 1=wstrzymaj, 2=wznów, 3=przerwij")
+
+        for idx, file in enumerate(valid_files, start=1):
+            if IMPORT_STOP:
+                log(f"⚠ Import przerwany przez użytkownika w folderze '{folder}'")
+                CONTROL_ACTIVE = False
+                IMPORT_PAUSE = False
+                break
+
+            while IMPORT_PAUSE:
+                time.sleep(0.2)
+
             src = os.path.join(folder_path, file)
             if file in existing_assets:
                 log(f"⚠ Pomijam duplikat w albumie: {file}")
                 continue
-            image_bytes = apply_watermark_to_bytes(src, folder)
+
+            # używamy gęstego watermarka
+            image_bytes = apply_dense_watermark_to_bytes(src, folder)
             asset_id = upload_asset_bytes(image_bytes, filename=file)
             asset_ids_to_add.append(asset_id)
 
+            # Pasek postępu
+            bar_length = 30
+            filled_length = int(bar_length * idx // total_files)
+            bar = '█' * filled_length + '-' * (bar_length - filled_length)
+            percent = int(idx / total_files * 100)
+            print(f"\r🔄 Import '{folder}': |{bar}| {percent}% ({idx}/{total_files})", end='')
+
+        print()  # koniec paska
         add_assets_to_album(album_id, asset_ids_to_add)
         SUMMARY['added_watermark'] += len(asset_ids_to_add)
         log(f"✅ Dodano {len(asset_ids_to_add)} zdjęć do albumu '{folder}'")
 
-def remove_deleted_assets_from_album(album_id, folder_path):
-    if DRY_RUN:
-        log(f"💡 DRY RUN: sprawdzanie brakujących zdjęć w {folder_path}")
+        IMPORT_STOP = False
+        IMPORT_PAUSE = False
+        CONTROL_ACTIVE = False
+# ======================================================
+
+# ===================== REMOVE WATERMARK ACTION ==================
+def remove_watermark_action():
+    if not os.path.exists(REMOVE_FILE):
+        log(f"Plik {REMOVE_FILE} nie istnieje. Brak zdjęć do wysłania bez watermarka.")
         return
 
-    assets = get_album_assets(album_id)
-    local_files = set(f for f in os.listdir(folder_path) if f.lower().endswith((".jpg", ".jpeg", ".png")))
-    removed_files = []
+    with open(REMOVE_FILE, "r", encoding="utf-8") as f:
+        files_to_send = [line.strip() for line in f.readlines() if line.strip()]
 
-    for asset in assets:
-        filename = asset.get("originalFileName")
-        asset_id = asset.get("id")
-        if filename and filename not in local_files:
-            remove_asset(asset_id)
-            removed_files.append(filename)
-            SUMMARY['removed'] += 1
+    for file_path in files_to_send:
+        if os.path.exists(file_path):
+            remove_watermark_in_place(file_path)
+            image_bytes = open(file_path, "rb").read()
+            upload_asset_bytes(io.BytesIO(image_bytes), filename=os.path.basename(file_path))
+            SUMMARY['added_no_watermark'] += 1
+            log(f"📤 Wysłano {file_path} bez watermarka")
+# ======================================================
 
-    if removed_files:
-        log(f"🗑 Usunięto {len(removed_files)} brakujących zdjęć z albumu '{os.path.basename(folder_path)}':")
-        for f in removed_files:
-            log(f"   - {f}")
-
-def remove_watermark_action():
-    for folder in os.listdir(IMPORT_DIR):
-        folder_path = os.path.join(IMPORT_DIR, folder)
-        if not os.path.isdir(folder_path):
-            continue
-
-        remove_file_path = os.path.join(folder_path, REMOVE_FILE)
-        files_to_upload = []
-        if os.path.exists(remove_file_path):
-            with open(remove_file_path, "r", encoding="utf-8") as f:
-                files_to_upload = [x.strip() for x in f.read().split(",") if x.strip()]
-
-        for file in sorted(os.listdir(folder_path)):
-            if not file.lower().endswith((".jpg", ".jpeg", ".png")):
-                continue
-
-            src = os.path.join(folder_path, file)
-            remove_watermark_in_place(src)
-            log(f"✔ Usunięto watermark: {file}")
-
-            if file in files_to_upload:
-                album_id = None
-                if not DRY_RUN:
-                    albums = get_albums()
-                    album = next((a for a in albums if a["albumName"] == folder), None)
-                    if album:
-                        album_id = album["id"]
-                    else:
-                        album_id = create_album(folder)
-
-                    assets = get_album_assets(album_id)
-                    existing_assets = {a["originalFileName"]: a["id"] for a in assets if "originalFileName" in a}
-                    if file in existing_assets:
-                        log(f"⚠ Plik '{file}' już istnieje w albumie, pomijam upload")
-                        continue
-
-                with open(src, "rb") as img_f:
-                    image_bytes = io.BytesIO(img_f.read())
-                asset_id = upload_asset_bytes(image_bytes, filename=file)
-                add_assets_to_album(album_id, [asset_id])
-                SUMMARY['added_no_watermark'] += 1
-                log(f"📤 Wysłano do Immich bez watermarka: {file}")
-
+# ===================== REMOVE MISSING ASSETS ==================
 def remove_missing_assets():
-    albums = get_albums()
     for folder in os.listdir(IMPORT_DIR):
         folder_path = os.path.join(IMPORT_DIR, folder)
         if not os.path.isdir(folder_path):
             continue
-
         album_id = None
         if not DRY_RUN:
+            albums = get_albums()
             album = next((a for a in albums if a["albumName"] == folder), None)
-            if not album:
-                log(f"⚠ Album '{folder}' nie istnieje w Immich, pomijam")
+            if album:
+                album_id = album["id"]
+            else:
                 continue
-            album_id = album["id"]
         else:
             album_id = f"dry_album_{folder}"
-
         remove_deleted_assets_from_album(album_id, folder_path)
 # ======================================================
 
 # ===================== MENU ============================
 def menu():
+    global IMPORT_PAUSE, IMPORT_STOP
     while True:
         print("\nWybierz akcję:")
-        print("1. Dodaj zdjęcia do Immich z watermarkiem")
+        print("1. Dodaj zdjęcia do Immich z gęstym watermarkiem")
         print("2. Usuń watermark i wyślij wybrane do Immich bez watermarka")
         print("3. Usuń zdjęcia z Immich, których nie ma lokalnie")
         print("4. Wyjście")
         choice = input("Twój wybór (1/2/3/4): ").strip()
         if choice == "1":
+            IMPORT_PAUSE = False
+            IMPORT_STOP = False
             import_photos()
         elif choice == "2":
             remove_watermark_action()

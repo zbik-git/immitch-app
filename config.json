@@ -1,6 +1,6 @@
 {
-  "IMMICH_URL": "http://138.2.140.15:2283",
-  "API_KEY": "RELAUHM7Kf2MOm7ZtjN1KuuDJ9nywfZBfVaWAWY44",
+  "IMMICH_URL": "https://demo.immich.app",
+  "API_KEY": "api",
   "IMPORT_DIR": "C:\\Users\\X\\immitch-app\\import",
   "DRY_RUN": false,
   "MAX_PREVIEW_SIZE": 1690,
